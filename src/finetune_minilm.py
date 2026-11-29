@@ -1,46 +1,63 @@
 import argparse
 
-from datasets import load_dataset
+import torch
+from datasets import DatasetDict, load_dataset
 from sentence_transformers import (
     SentenceTransformer,
     SentenceTransformerTrainer,
     SentenceTransformerTrainingArguments,
-    losses,
 )
-from sentence_transformers.training_args import BatchSamplers
+from sentence_transformers.sentence_transformer import losses
+from sentence_transformers.sentence_transformer.training_args import (
+    BatchSamplers,
+    MultiDatasetBatchSamplers,
+)
 
 from utils import DATASETS, PROJECT_ROOT
+from retrieval.dense_retrieval import clear_embedding_cache
 
 BASE_MODEL = "sentence-transformers/all-MiniLM-L6-v2"
 OUTPUT_DIR = PROJECT_ROOT / "models" / "minilm_finetuned"
+SEED = 6
 
 
 def load_training_pairs():
-    filenames = [PROJECT_ROOT / "data" / "training" / dataset / "retriever_model_inputs.jsonl" for dataset in DATASETS]
-    train_dataset = load_dataset("json", data_files=[str(path) for path in filenames], split="train")
+    datasets = {}
 
-    return train_dataset
+    for dataset in DATASETS:
+        path = (
+            PROJECT_ROOT
+            / "data"
+            / "training"
+            / dataset
+            / "retriever_model_inputs.jsonl"
+        )
+        datasets[dataset] = load_dataset("json", data_files=str(path), split="train")
+
+    return DatasetDict(datasets)
 
 
-def fine_tune(train_dataset):
+def fine_tune(train_dataset, epochs, batch_size, learning_rate):
     model = SentenceTransformer(BASE_MODEL)
     print("Tokenizer:", type(model.tokenizer).__name__)
     print("Max sequence length:", model.max_seq_length)
-    print("Embedding dimensions:", model.get_sentence_embedding_dimension())
+    print("Embedding dimensions:", model.get_embedding_dimension())
 
     loss = losses.MultipleNegativesRankingLoss(model)
 
-    # TODO: We should change these when training
     training_args = SentenceTransformerTrainingArguments(
         output_dir=str(OUTPUT_DIR / "checkpoints"),
-        num_train_epochs=2,
-        per_device_train_batch_size=16,
-        learning_rate=2e-5,
+        num_train_epochs=epochs,
+        per_device_train_batch_size=batch_size,
+        learning_rate=learning_rate,
         warmup_ratio=0.1,
+        bf16=torch.cuda.is_available() and torch.cuda.is_bf16_supported(),
         batch_sampler=BatchSamplers.NO_DUPLICATES,
-        seed=6,
+        multi_dataset_batch_sampler=MultiDatasetBatchSamplers.PROPORTIONAL,
+        seed=SEED,
         save_strategy="no",
         eval_strategy="no",
+        logging_steps=20,
         report_to="none",
     )
 
@@ -56,15 +73,26 @@ def fine_tune(train_dataset):
     model.save(str(final_dir))
     print("Fine-tuned model saved to:", final_dir)
 
+    clear_embedding_cache("dense_finetuned")
+
 
 def main():
-    train_dataset = load_training_pairs()
-    print("Training pairs:", len(train_dataset))
-    print("Columns:", train_dataset.column_names)
-    print("Sample anchor:", train_dataset[0]["anchor"][:120])
-    print("Sample positive:", train_dataset[0]["positive"][:120])
+    parser = argparse.ArgumentParser()
+    parser.add_argument("--epochs", type=int, default=5)
+    parser.add_argument("--batch-size", type=int, default=128)
+    parser.add_argument("--lr", type=float, default=5e-5)
+    args = parser.parse_args()
 
-    # fine_tune(train_dataset)
+    train_dataset = load_training_pairs()
+
+    for name, dataset in train_dataset.items():
+        print(f"{name}: {len(dataset)} training pairs, columns {dataset.column_names}")
+
+    sample = train_dataset["fiqa"][0]
+    print("Sample anchor:", sample["anchor"][:100])
+    print("Sample positive:", sample["positive"][:100])
+
+    fine_tune(train_dataset, args.epochs, args.batch_size, args.lr)
 
 
 if __name__ == "__main__":

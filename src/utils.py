@@ -9,6 +9,7 @@ PROJECT_ROOT = Path(__file__).resolve().parents[1]
 DATA_DIRECTORY = PROJECT_ROOT / "data"
 TOP_K = 100
 DATASETS = ["fiqa", "scifact"]
+SPLITS = ["retriever_train", "router_train", "validation", "test", "train"]
 
 
 def load_json(path):
@@ -56,6 +57,22 @@ def make_bm25_tokenizer():
         stopwords=None,
         stemmer=None,
     )
+
+def load_corpus(dataset_name):
+    path = DATA_DIRECTORY / "processed" / dataset_name / "corpus.jsonl"
+    doc_ids, document_text = [], []
+
+    with path.open("r", encoding="utf-8") as file:
+        for line in file:
+            row = json.loads(line)
+
+            if not row["retrieval_text"].strip():
+                continue
+
+            doc_ids.append(row["doc_id"])
+            document_text.append(row["retrieval_text"])
+
+    return doc_ids, document_text
 
 
 # ---------------------------
