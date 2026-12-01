@@ -31,6 +31,9 @@ MODELS = {
 EMBEDDING_DIR = DATA_DIRECTORY / "embeddings"
 ENCODE_BATCH_SIZE = 256
 
+def get_device():
+    return "cuda" if torch.cuda.is_available() else "cpu"
+
 def clear_embedding_cache(model_key):
     try:
         shutil.rmtree(EMBEDDING_DIR / model_key)
@@ -73,7 +76,7 @@ class DenseRetriever(Retriever):
     def __init__(self, model_name, dataset_name):
         self.name = model_name
 
-        self.device = "cuda" if torch.cuda.is_available() else "cpu"
+        self.device = get_device()
         print(f"{self.name}: Using device {self.device}")
 
         self.model = SentenceTransformer(MODELS[model_name], device=self.device)
