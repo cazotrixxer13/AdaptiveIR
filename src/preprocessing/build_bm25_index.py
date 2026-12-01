@@ -1,13 +1,12 @@
 
-from pathlib import Path
 
 import bm25s
 
-from utils import DATASETS, read_jsonl, make_bm25_tokenizer
+from utils import DATA_DIRECTORY, DATASETS, read_jsonl, make_bm25_tokenizer
 
 
 def load_documents(dataset_name):
-    corpus_path = (Path("data/processed") / dataset_name / "corpus.jsonl")
+    corpus_path = (DATA_DIRECTORY / "processed" / dataset_name / "corpus.jsonl")
 
     return [
         {"doc_id": row["doc_id"], "text": row["retrieval_text"]}
@@ -37,7 +36,7 @@ def build_bm25_index(dataset_name):
 
     retriever.index(corpus_tokens)
 
-    output_dir = Path("data/bm25_index") / dataset_name
+    output_dir = DATA_DIRECTORY / "bm25_index" / dataset_name
     output_dir.mkdir(parents=True, exist_ok=True)
 
     retriever.save(str(output_dir), corpus=documents)

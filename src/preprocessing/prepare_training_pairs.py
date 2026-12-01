@@ -1,13 +1,12 @@
 
 import json
-from pathlib import Path
 
-from utils import DATASETS, load_split, read_jsonl
+from utils import DATA_DIRECTORY, DATASETS, load_split, read_jsonl
 
 
 def load_required_documents(dataset_name, document_ids):
     corpus_path = (
-        Path("data/processed") / dataset_name / "corpus.jsonl"
+        DATA_DIRECTORY / "processed" / dataset_name / "corpus.jsonl"
     )
 
     return {
@@ -26,7 +25,7 @@ def prepare_training_pairs(dataset_name):
 
     documents = load_required_documents(dataset_name, positive_doc_ids)
 
-    output_dir = Path("data/training") / dataset_name
+    output_dir = DATA_DIRECTORY / "training" / dataset_name
     output_dir.mkdir(parents=True, exist_ok=True)
 
     pairs_path = output_dir / "retriever_pairs.jsonl"

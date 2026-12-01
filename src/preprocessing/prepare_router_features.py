@@ -1,6 +1,5 @@
 
 import re
-from pathlib import Path
 
 import joblib
 import numpy as np
@@ -9,7 +8,7 @@ from sklearn.feature_extraction.text import TfidfVectorizer
 from sklearn.decomposition import TruncatedSVD
 from sklearn.preprocessing import StandardScaler
 
-from utils import DATASETS, load_json, save_json, write_jsonl
+from utils import DATA_DIRECTORY, PROJECT_ROOT, DATASETS, load_json, save_json, write_jsonl
 
 
 
@@ -23,7 +22,7 @@ def load_split_queries(split_name):
     rows = []
 
     for dataset_name in DATASETS:
-        queries = load_json(Path("data/splits") / dataset_name / f"queries_{split_name}.json")
+        queries = load_json(DATA_DIRECTORY / "splits" / dataset_name / f"queries_{split_name}.json")
 
         for query_id, query_text in sorted(queries.items()):
             rows.append({
@@ -104,8 +103,8 @@ def save_features(path, rows, features):
 
 
 def main():
-    output_dir = Path("data/router_features")
-    model_dir = Path("models")
+    output_dir = DATA_DIRECTORY / "router_features"
+    model_dir = PROJECT_ROOT / "models"
 
     output_dir.mkdir(parents=True, exist_ok=True)
     model_dir.mkdir(parents=True, exist_ok=True)

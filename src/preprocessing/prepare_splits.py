@@ -1,8 +1,7 @@
 
 import random
-from pathlib import Path
 
-from utils import DATASETS, load_json, read_jsonl, save_json
+from utils import DATA_DIRECTORY, DATASETS, load_json, read_jsonl, save_json
 
 SEED = 6
 SCIFACT_VALIDATION_RATIO = 0.20
@@ -10,13 +9,13 @@ ROUTER_TRAIN_RATIO = 0.60
 
 
 def load_processed_queries(dataset_name):
-    path = Path("data/processed") / dataset_name / "queries.jsonl"
+    path = DATA_DIRECTORY / "processed" / dataset_name / "queries.jsonl"
 
     return {row["query_id"]: row["text"] for row in read_jsonl(path)}
 
 
 def load_qrels(dataset_name):
-    directory = Path("data/parsed") / dataset_name
+    directory = DATA_DIRECTORY / "parsed" / dataset_name
     qrels = {}
 
     for path in directory.glob("qrels_*.json"):
@@ -71,7 +70,7 @@ def prepare_dataset(dataset_name):
         current_ids = set(qrels[split])
         all_ids.update(current_ids)
 
-    output_dir = Path("data/splits") / dataset_name
+    output_dir = DATA_DIRECTORY / "splits" / dataset_name
 
     for split, judgments in qrels.items():
         split_queries = {query_id: queries[query_id] for query_id in judgments}

@@ -1,8 +1,7 @@
 
 import re
-from pathlib import Path
 
-from utils import DATASETS, load_json, write_jsonl
+from utils import DATA_DIRECTORY, DATASETS, load_json, write_jsonl
 
 
 def normalize_text(text):
@@ -19,8 +18,8 @@ def combine_title_text(title, text):
 
 
 def preprocess_dataset(dataset_name):
-    input_dir = Path("data/parsed") / dataset_name
-    output_dir = Path("data/processed") / dataset_name
+    input_dir = DATA_DIRECTORY / "parsed" / dataset_name
+    output_dir = DATA_DIRECTORY / "processed" / dataset_name
 
     corpus = load_json(input_dir / "corpus.json")
     queries = load_json(input_dir / "queries.json")
@@ -52,7 +51,7 @@ def preprocess_dataset(dataset_name):
 
 
 def check_empty_doc_qrels(dataset_name, empty_doc_ids):
-    input_dir = Path("data/parsed") / dataset_name
+    input_dir = DATA_DIRECTORY / "parsed" / dataset_name
 
     for qrels_file in sorted(input_dir.glob("qrels_*.json")):
         qrels = load_json(qrels_file)

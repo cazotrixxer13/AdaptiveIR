@@ -1,8 +1,7 @@
 
 from datasets import load_dataset
-from pathlib import Path
 
-from utils import DATASETS, save_json
+from utils import DATA_DIRECTORY, DATASETS, save_json
 
 def load_beir_dataset(dataset_name):
     corpus_raw = load_dataset(f"BeIR/{dataset_name}", "corpus", split="corpus")
@@ -60,7 +59,7 @@ def validate_dataset(corpus, queries, qrels):
 
 
 def save_parsed_dataset(dataset_name, corpus, queries, qrels):
-    output_dir = Path("data/parsed") / dataset_name
+    output_dir = DATA_DIRECTORY / "parsed" / dataset_name
 
     save_json(output_dir / "corpus.json", corpus)
     save_json(output_dir / "queries.json", queries)
