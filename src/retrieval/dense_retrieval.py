@@ -29,7 +29,7 @@ MODELS = {
 }
 
 EMBEDDING_DIR = DATA_DIRECTORY / "embeddings"
-ENCODE_BATCH_SIZE = 256
+ENCODE_BATCH_SIZE = 64
 
 def get_device():
     return "cuda" if torch.cuda.is_available() else "cpu"
@@ -77,6 +77,7 @@ class DenseRetriever(Retriever):
         self.name = model_name
 
         self.device = get_device()
+        self.uses_cuda = self.device == "cuda"
         print(f"{self.name}: Using device {self.device}")
 
         self.model = SentenceTransformer(MODELS[model_name], device=self.device)

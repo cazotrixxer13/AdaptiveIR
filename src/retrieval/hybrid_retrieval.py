@@ -7,6 +7,7 @@ from retrieval.bm25_sparse_retrieval import BM25Retriever
 from retrieval.dense_retrieval import DenseRetriever, get_device
 from utils import (
     PROJECT_ROOT,
+    load_json,
     TOP_K,
     load_corpus,
     load_split,
@@ -30,12 +31,15 @@ CROSS_ENCODER_MODELS = {
 FUSION_MODES = ["none", "rrf"]
 
 
-def rrf(rankings: list[list[str]], k=RRF_K):
+def rrf(rankings: list[list[str]], k=RRF_K, weights=None):
     scores = {}
 
-    for retrieval_method in rankings:
+    if weights is None:
+        weights = [1.0] * len(rankings)
+
+    for retrieval_method, weight in zip(rankings, weights):
         for rank, doc_id in enumerate(retrieval_method, start=1):
-            scores[doc_id] = scores.get(doc_id, 0.0) + (1.0 / (k + rank))
+            scores[doc_id] = scores.get(doc_id, 0.0) + (weight / (k + rank))
 
     def get_score(item):
         return item[1]
@@ -49,17 +53,26 @@ class HybridRetriever(Retriever):
     name = "hybrid"
 
     def __init__(
-        self, sparse_retriever: Retriever, dense_retriever: Retriever, depth=TOP_K
+        self, sparse_retriever: Retriever, dense_retriever: Retriever, depth=TOP_K, dense_weight=0.5
     ):
         self.sparse = sparse_retriever
         self.dense = dense_retriever
         self.depth = depth
+        self.dense_weight = dense_weight
+        self.uses_cuda = getattr(dense_retriever, "uses_cuda", False)
 
     def search(self, query, k=TOP_K):
         sparse_ids, _ = self.sparse.search(query, self.depth)
         dense_ids, _ = self.dense.search(query, self.depth)
 
-        doc_ids, scores = rrf([sparse_ids, dense_ids])
+        return self.fuse_rankings(sparse_ids, dense_ids, k)
+
+    def fuse_rankings(self, sparse_ids, dense_ids, k=TOP_K):
+        # The router already has both rankings, so do not retrieve again.
+        doc_ids, scores = rrf(
+            [sparse_ids[:self.depth], dense_ids[:self.depth]],
+            weights=[1.0 - self.dense_weight, self.dense_weight],
+        )
         return doc_ids[:k], scores[:k]
 
 
@@ -75,23 +88,23 @@ class HybridRerankRetriever(Retriever):
         fusion="none",
         rerank_depth=TOP_K,
     ):
-        if fusion not in FUSION_MODES:
-            raise ValueError(
-                f"unknown fusion mode {fusion!r}, expected one of {FUSION_MODES}"
-            )
-
         self.hybrid = hybrid_retriever
         self.rerank_depth = rerank_depth
         self.fusion = fusion
         model_name = CROSS_ENCODER_MODELS.get(reranker, reranker)
-        self.cross_encoder = CrossEncoder(model_name, device=get_device())
+        self.uses_cuda = get_device() == "cuda"
+        self.cross_encoder = CrossEncoder(model_name, max_length=512, device=get_device())
 
         doc_ids, texts = load_corpus(dataset_name)
         self.doc_texts = dict(zip(doc_ids, texts))
 
     def search(self, query, k=TOP_K):
         candidate_ids, _ = self.hybrid.search(query, self.rerank_depth)
+        return self.rerank_candidates(query, candidate_ids, k)
 
+    def rerank_candidates(self, query, candidate_ids, k=TOP_K):
+        # Rerank the existing hybrid candidates, not a second retrieval run.
+        candidate_ids = list(candidate_ids[:self.rerank_depth])
         if not candidate_ids:
             return [], []
 
@@ -101,10 +114,11 @@ class HybridRerankRetriever(Retriever):
 
         scores = self.cross_encoder.predict(
             cross_encoder_pairs,
-            batch_size=len(cross_encoder_pairs),
+            batch_size=16,
             show_progress_bar=False,
         )
 
+        scores = np.asarray(scores, dtype=float).reshape(-1)
         document_order = np.argsort(-scores, kind="stable")  # sort descending
         reranked_ids = [candidate_ids[i] for i in document_order]
 
@@ -115,15 +129,24 @@ class HybridRerankRetriever(Retriever):
         return reranked_ids[:k], scores[document_order[:k]].tolist()
 
 
-def build_hybrid(dataset_name, rerank=False, reranker="pretrained", fusion="none"):
+def retrieval_settings(dataset_name):
+    return load_json(PROJECT_ROOT / "retrieval_config.json")["datasets"][dataset_name]
+
+
+def build_hybrid(dataset_name, rerank=False, reranker=None, fusion=None):
     bm25 = BM25Retriever(dataset_name)
     dense = DenseRetriever("dense_finetuned", dataset_name)
-    hybrid = HybridRetriever(bm25, dense)
+    settings = retrieval_settings(dataset_name)
+    hybrid = HybridRetriever(bm25, dense, dense_weight=settings["dense_weight"])
 
     if not rerank:
         return hybrid
 
-    return HybridRerankRetriever(hybrid, dataset_name, reranker=reranker, fusion=fusion)
+    return HybridRerankRetriever(
+        hybrid, dataset_name, reranker=reranker or settings["reranker"],
+        fusion=fusion or settings["rerank_fusion"],
+        rerank_depth=settings["rerank_depth"],
+    )
 
 
 def main():
@@ -135,10 +158,10 @@ def main():
     )
     parser.add_argument(
         "--reranker",
-        default="pretrained",
+        default=None,
         help="'pretrained', 'finetuned' or a path to a cross encoder",
     )
-    parser.add_argument("--fusion", choices=FUSION_MODES, default="rrf")
+    parser.add_argument("--fusion", choices=FUSION_MODES, default=None)
     args = parser.parse_args()
 
     retriever = build_hybrid(

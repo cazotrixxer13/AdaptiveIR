@@ -50,32 +50,9 @@ def preprocess_dataset(dataset_name):
     return empty_doc_ids
 
 
-def check_empty_doc_qrels(dataset_name, empty_doc_ids):
-    input_dir = DATA_DIRECTORY / "parsed" / dataset_name
-
-    for qrels_file in sorted(input_dir.glob("qrels_*.json")):
-        qrels = load_json(qrels_file)
-
-        affected_queries = set()
-        relevant_judgments = 0
-
-        for query_id, docs in qrels.items():
-            for doc_id, score in docs.items():
-                if doc_id in empty_doc_ids and score > 0:
-                    affected_queries.add(query_id)
-                    relevant_judgments += 1
-
-        print(
-            f"{qrels_file.stem}: "
-            f"{len(affected_queries)} affected queries, "
-            f"{relevant_judgments} relevant judgments"
-        )
-
-
 def main():
     for dataset_name in DATASETS:
-        empty_doc_ids = preprocess_dataset(dataset_name)
-        check_empty_doc_qrels(dataset_name, empty_doc_ids)
+        preprocess_dataset(dataset_name)
 
 
 if __name__ == "__main__":

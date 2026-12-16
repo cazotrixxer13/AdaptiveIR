@@ -1,0 +1,23 @@
+{
+  "version": 1,
+  "selected_using": "validation: model/fusion comparison using identical hybrid candidates",
+  "reranker": "finetuned",
+  "rerank_fusion": "none",
+  "datasets": {
+    "fiqa": {
+      "dense_weight": 0.9,
+      "rerank_candidate_pool": "hybrid",
+      "rerank_depth": 100,
+      "reranker": "pretrained",
+      "rerank_fusion": "rrf"
+    },
+    "scifact": {
+      "dense_weight": 0.5,
+      "rerank_candidate_pool": "hybrid",
+      "rerank_depth": 100,
+      "reranker": "finetuned",
+      "rerank_fusion": "rrf"
+    }
+  },
+  "selection_latency_penalty": 0.0002
+}

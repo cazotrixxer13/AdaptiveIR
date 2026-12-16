@@ -4,6 +4,7 @@ import time
 from pathlib import Path
 from abc import ABC, abstractmethod
 import numpy as np
+import torch
 
 PROJECT_ROOT = Path(__file__).resolve().parents[1]
 DATA_DIRECTORY = PROJECT_ROOT / "data"
@@ -92,7 +93,10 @@ def ndcg_at_k(ranked_doc_ids, relevant, k=10):
         gain / math.log2(rank + 1) for rank, gain in enumerate(ideal_gains, start=1)
     )
 
-    return dcg / ideal_dcg if ideal_dcg > 0 else 0.0
+    if ideal_dcg <= 0:
+        return 0.0
+
+    return min(1.0, max(0.0, dcg / ideal_dcg))
 
 
 def recall_at_k(ranked_doc_ids, relevant, k=100):
@@ -145,9 +149,15 @@ def run_retriever(retriever: Retriever, queries, qrels, k=TOP_K, show_progress=T
 
     records = []
 
+    def sync_if_cuda():
+        if getattr(retriever, "uses_cuda", False) and torch.cuda.is_available():
+            torch.cuda.synchronize()
+
     for i, query_id in enumerate(query_ids, start=1):
+        sync_if_cuda()
         start = time.perf_counter()
         doc_ids, scores = retriever.search(queries[query_id], k)
+        sync_if_cuda()
         latency_ms = (time.perf_counter() - start) * 1000
 
         # Example structure:

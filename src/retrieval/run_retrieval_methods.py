@@ -9,6 +9,7 @@ from retrieval.hybrid_retrieval import (
     FUSION_MODES,
     HybridRerankRetriever,
     HybridRetriever,
+    retrieval_settings,
 )
 from utils import (
     DATA_DIRECTORY,
@@ -24,18 +25,22 @@ from utils import (
 # The order is important
 METHODS = ["bm25", "dense_pretrained", "dense_finetuned", "hybrid", "hybrid_rerank"]
 SPLITS = ["router_train", "validation", "test"]
+DEFAULT_SPLITS = ["router_train", "validation"]
 
 RESULTS_DIR = DATA_DIRECTORY / "retrieval_results"
 LABELS_DIR = DATA_DIRECTORY / "router_labels"
 
 
-def build_retrievers(dataset_name, reranker="finetuned", fusion="rrf"):
+def build_retrievers(dataset_name, reranker=None, fusion=None):
+    settings = retrieval_settings(dataset_name)
     bm25 = BM25Retriever(dataset_name)
     dense_pretrained = DenseRetriever("dense_pretrained", dataset_name)
     dense_finetuned = DenseRetriever("dense_finetuned", dataset_name)
-    hybrid = HybridRetriever(bm25, dense_finetuned)
+    hybrid = HybridRetriever(bm25, dense_finetuned, dense_weight=settings["dense_weight"])
     hybrid_rerank = HybridRerankRetriever(
-        hybrid, dataset_name, reranker=reranker, fusion=fusion
+        hybrid, dataset_name, reranker=reranker or settings["reranker"],
+        fusion=fusion or settings["rerank_fusion"],
+        rerank_depth=settings["rerank_depth"],
     )
 
     return {
@@ -85,24 +90,28 @@ def build_router_labels(dataset_name, results_per_method):
 def main():
     parser = argparse.ArgumentParser()
     parser.add_argument("--datasets", nargs="+", choices=DATASETS, default=DATASETS)
-    parser.add_argument("--splits", nargs="+", default=SPLITS, choices=SPLITS)
+    parser.add_argument("--splits", nargs="+", default=DEFAULT_SPLITS, choices=SPLITS)
     parser.add_argument(
         "--reranker",
-        default="finetuned",
+        default=None,
         help="'pretrained' / 'finetuned' or a path to a cross encoder",
     )
-    parser.add_argument("--rerank-fusion", choices=FUSION_MODES, default="rrf")
+    parser.add_argument("--rerank-fusion", choices=FUSION_MODES, default=None)
     args = parser.parse_args()
 
-    summary = {}
-    router_labels = {split: [] for split in args.splits}
+    generate_retrieval_results(args.datasets, args.splits, args.reranker, args.rerank_fusion)
 
-    for dataset_name in args.datasets:
+
+def generate_retrieval_results(datasets=DATASETS, splits=DEFAULT_SPLITS, reranker=None, fusion=None):
+    summary = {}
+    router_labels = {split: [] for split in splits}
+
+    for dataset_name in datasets:
         print(f"\n[===== {dataset_name.upper()} =====]")
-        retrievers = build_retrievers(dataset_name, args.reranker, args.rerank_fusion)
+        retrievers = build_retrievers(dataset_name, reranker, fusion)
         summary[dataset_name] = {}
 
-        for split in args.splits:
+        for split in splits:
             queries, qrels = load_split(dataset_name, split)
             print(f"\n--- {split}: {len(qrels)} queries ---")
             results_per_method = {}

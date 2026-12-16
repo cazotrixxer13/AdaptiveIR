@@ -26,7 +26,7 @@ from utils import DATASETS, TOP_K, compute_metrics, load_corpus, load_split
 
 SEED = 6
 MAX_LENGTH = 512
-EVAL_BATCH_SIZE = 256
+EVAL_BATCH_SIZE = 32
 
 
 def fine_tune(train_dataset, num_negatives, epochs, batch_size, learning_rate):
@@ -35,7 +35,10 @@ def fine_tune(train_dataset, num_negatives, epochs, batch_size, learning_rate):
     )
 
     # Multiply the error of every positive by num_negatives (e.g 5) so both pos and neg contribute evenly
-    loss = BinaryCrossEntropyLoss(model, pos_weight=torch.tensor(float(num_negatives)))
+    loss = BinaryCrossEntropyLoss(
+        model, pos_weight=torch.tensor(float(num_negatives), device=model.device)
+    )
+    print("Cross-Encoder training device:", model.device)
 
     training_args = CrossEncoderTrainingArguments(
         output_dir=str(CROSS_ENCODER_FINETUNED.parent / "checkpoints"),
@@ -74,7 +77,7 @@ def evaluate_on_validation(hybrids, rerankers):
         ]
 
         for reranker in rerankers:
-            model = CrossEncoder(CROSS_ENCODER_MODELS[reranker], device=get_device())
+            model = CrossEncoder(CROSS_ENCODER_MODELS[reranker], max_length=MAX_LENGTH, device=get_device())
             all_scores = model.predict(
                 pairs, batch_size=EVAL_BATCH_SIZE, show_progress_bar=False
             )

@@ -14,7 +14,7 @@ from sentence_transformers.sentence_transformer.training_args import (
 )
 
 from utils import DATASETS, PROJECT_ROOT
-from retrieval.dense_retrieval import clear_embedding_cache
+from retrieval.dense_retrieval import clear_embedding_cache, get_device
 
 BASE_MODEL = "sentence-transformers/all-MiniLM-L6-v2"
 OUTPUT_DIR = PROJECT_ROOT / "models" / "minilm_finetuned"
@@ -38,7 +38,8 @@ def load_training_pairs():
 
 
 def fine_tune(train_dataset, epochs, batch_size, learning_rate):
-    model = SentenceTransformer(BASE_MODEL)
+    model = SentenceTransformer(BASE_MODEL, device=get_device())
+    print("MiniLM training device:", model.device)
     print("Tokenizer:", type(model.tokenizer).__name__)
     print("Max sequence length:", model.max_seq_length)
     print("Embedding dimensions:", model.get_embedding_dimension())
@@ -78,9 +79,9 @@ def fine_tune(train_dataset, epochs, batch_size, learning_rate):
 
 def main():
     parser = argparse.ArgumentParser()
-    parser.add_argument("--epochs", type=int, default=5)
-    parser.add_argument("--batch-size", type=int, default=128)
-    parser.add_argument("--lr", type=float, default=5e-5)
+    parser.add_argument("--epochs", type=int, default=2)
+    parser.add_argument("--batch-size", type=int, default=32)
+    parser.add_argument("--lr", type=float, default=2e-5)
     args = parser.parse_args()
 
     train_dataset = load_training_pairs()
