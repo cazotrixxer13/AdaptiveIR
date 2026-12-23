@@ -1,10 +1,7 @@
-"""Features observable BEFORE the Cross-Encoder; shared offline and live.
-
-No relevance judgments, CE outputs, latency labels, IDs as numeric inputs or
-cached router-train-only statistics. IDs are used only for rank agreement.
-"""
 import numpy as np
-from router.bm25_probe import make_features, CHEAP_FEATURE_NAMES, TOKEN_PATTERN
+from sklearn.feature_extraction.text import CountVectorizer, TfidfVectorizer
+from sklearn.decomposition import TruncatedSVD
+from router.bm25_probe import make_features, CHEAP_FEATURE_NAMES, TOKEN_PATTERN, query_features
 
 DENSE_NAMES = ('dense_count','dense_top1','dense_top2','dense_top10',
                'dense_top1_gap2','dense_top1_gap10','dense_mean10','dense_std10',
@@ -46,7 +43,6 @@ def overlap(a,b,k):
 
 
 def rank_of(doc, ranking):
-    # Normalized rank, 1.01 for absent. No document-ID encoding.
     return (ranking.index(doc)+1)/100 if doc is not None and doc in ranking else 1.01
 
 
@@ -81,3 +77,122 @@ def lexical_features(query, ids, doc_texts):
         return np.zeros(len(TEXT_NAMES))
     return np.array([coverage[0],np.mean(coverage),max(coverage),np.mean(jac),exact[0],
                      np.mean(exact),np.mean(lengths),np.mean(bigrams)])
+
+
+class CorpusTerms:
+    def __init__(self, texts):
+        self.ids = {doc: i for i, doc in enumerate(texts)}
+        vectorizer = CountVectorizer(token_pattern=TOKEN_PATTERN.pattern, dtype=np.int32)
+        self.counts = vectorizer.fit_transform(texts.values()).tocsr()
+        self.vocab = vectorizer.vocabulary_
+        df = np.bincount(self.counts.indices, minlength=self.counts.shape[1])
+        self.idf = np.log1p((len(texts) - df + .5) / (df + .5))
+        self.lengths = np.asarray(self.counts.sum(axis=1)).ravel()
+        self.norms = np.sqrt(self.counts.power(2) @ (self.idf ** 2))
+
+    def query(self, text):
+        words = TOKEN_PATTERN.findall(text.lower())
+        idx = [self.vocab[w] for w in words if w in self.vocab]
+        terms, tf = np.unique(np.asarray(idx, dtype=int), return_counts=True)
+        return terms, tf, self.idf[terms], len(words)
+
+    def stats(self, query):
+        terms, tf, weights, n = query
+        return np.array([len(terms) / max(n, 1), tf.sum() / max(n, 1),
+                         weights.mean() if len(weights) else 0.,
+                         weights.max() if len(weights) else 0.,
+                         weights.min() if len(weights) else 0.,
+                         weights.std() if len(weights) else 0.])
+
+    def match(self, query, ids):
+        if not ids:
+            return np.zeros((0, 6), dtype=np.float32)
+        terms, tf, weights, _ = query
+        ix = np.asarray([self.ids[d] for d in ids])
+        lengths = self.lengths[ix]
+        if not len(terms):
+            return np.column_stack([np.zeros((len(ix), 5)), np.log1p(lengths)]).astype(np.float32)
+        counts = self.counts[ix][:, terms].toarray()
+        present = counts > 0
+        qw = weights * tf
+        rare = weights >= np.median(weights)
+        cosine = (counts @ (qw * weights)) / (self.norms[ix] * np.linalg.norm(qw) + 1e-8)
+        return np.column_stack([present.mean(axis=1), present @ weights / (weights.sum() + 1e-8),
+                                cosine, np.log1p(counts) @ weights / (weights.sum() + 1e-8),
+                                present[:, rare].mean(axis=1), np.log1p(lengths)])
+
+
+def aggregate(x):
+    if not len(x):
+        return np.zeros(24)
+    return np.r_[x[0], x[:3].mean(0), x[:10].max(0), x[:10].mean(0)]
+
+
+def score_shape(ranking):
+    scores = np.round(np.asarray(ranking[1], dtype=float), 6)
+    if not len(scores):
+        return np.zeros(12)
+    spread = max(1e-8, float(scores[0] - scores[-1]))
+    ranks = np.minimum([1, 2, 4, 9, 19, 49], len(scores) - 1)
+    return np.r_[(scores[0] - scores[ranks]) / spread,
+                 scores[ranks] / (abs(scores[0]) + 1e-8)]
+
+
+def direct_features(text, dataset, terms, query):
+    words = TOKEN_PATTERN.findall(text.lower())
+    first = words[0] if words else ''
+    cues = ['what', 'how', 'why', 'when', 'where', 'who', 'which', 'is', 'can', 'should', 'does']
+    return np.r_[query_features(text, dataset), terms.stats(query),
+                 [float(first == cue) for cue in cues],
+                 sum(c.isupper() for c in text) / max(1, len(text)),
+                 sum(not c.isalnum() and not c.isspace() for c in text) / max(1, len(text))]
+
+
+def bm25_features(text, dataset, terms, query, sparse, direct):
+    old = first_features(text, dataset, sparse)
+    return np.r_[old, direct[10:], score_shape(sparse), aggregate(terms.match(query, sparse[0][:10]))]
+
+
+def hybrid_features(text, dataset, terms, query, sparse, dense, hybrid, cheap):
+    old = second_features(text, dataset, sparse, dense, hybrid, mode='scores', first=cheap[:24])
+    return np.r_[old, cheap[24:], score_shape(dense), score_shape(hybrid),
+                 aggregate(terms.match(query, dense[0][:10])),
+                 aggregate(terms.match(query, hybrid[0][:10]))]
+
+
+class QueryProjection:
+    def __init__(self, seed):
+        self.seed = seed
+        self.parts = []
+
+    def fit(self, texts):
+        self.parts = []
+        for analyzer, ngram, target in [('word', (1, 2), 48), ('char_wb', (3, 5), 32)]:
+            vectorizer = TfidfVectorizer(analyzer=analyzer, ngram_range=ngram,
+                                         min_df=2, max_features=15000,
+                                         sublinear_tf=True, dtype=np.float32)
+            try:
+                x = vectorizer.fit_transform(texts)
+            except ValueError:
+                continue
+            n = min(target, x.shape[0] - 1, x.shape[1] - 1)
+            if n < 1:
+                continue
+            svd = TruncatedSVD(n_components=n, n_iter=7, random_state=self.seed)
+            svd.fit(x)
+            self.parts.append((vectorizer, svd))
+        return self
+
+    def transform(self, texts):
+        return np.hstack([svd.transform(vec.transform(texts)) for vec, svd in self.parts]) if self.parts else np.zeros((len(texts), 0))
+
+
+def features(mode, text, dataset, terms, sparse, dense=None, hybrid=None):
+    query = terms.query(text)
+    direct = direct_features(text, dataset, terms, query)
+    cheap = bm25_features(text, dataset, terms, query, sparse, direct)
+    if mode == 'bm25_probe':
+        return cheap
+    if mode == 'hybrid_probe':
+        return hybrid_features(text, dataset, terms, query, sparse, dense, hybrid, cheap)
+    raise ValueError(mode)

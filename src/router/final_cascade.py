@@ -1,357 +1,323 @@
 import argparse
 import csv
-import itertools
 import time
 from dataclasses import dataclass
 
 import joblib
 import numpy as np
-from sklearn.dummy import DummyClassifier
-from sklearn.ensemble import HistGradientBoostingRegressor
-from sklearn.linear_model import LogisticRegression
-from sklearn.neural_network import MLPClassifier
-from sklearn.pipeline import make_pipeline
-from sklearn.preprocessing import StandardScaler
 from threadpoolctl import threadpool_limits
-from router.data import METHODS, METHOD_INDEX, load_router_data
-from router.final_features import first_features, second_features
+
+from router.data import METHODS, RouterData, load_router_data
+from router.final_features import CorpusTerms, QueryProjection, direct_features, bm25_features, hybrid_features, features
+from router.final_models import B, P, D, H, R, CONFIGS, fit_models, predict
 from utils import DATASETS, DATA_DIRECTORY, PROJECT_ROOT, TOP_K, load_corpus, load_json, read_jsonl, save_json
 
 SEED = 6
-OUT = DATA_DIRECTORY / 'router_results' / 'clean_cascade'
-MODEL = PROJECT_ROOT / 'models' / 'query_router_clean'
-STAGE1_NAMES = ('hybrid_mlp','best_later_mlp','best_later_logreg')
-B, H, R = (METHOD_INDEX[m] for m in ('bm25','hybrid','hybrid_rerank'))
-BUDGETS = (40.,)
-PRIMARY_BUDGET = 20.
-RETENTION_TOLERANCE = .005
+MEMBERS = 2
+MAX_EPOCHS = 250
+FIQA_SHARE = .75
+MODEL = PROJECT_ROOT / 'models' / 'query_router_final_three'
+OUT = DATA_DIRECTORY / 'router_results' / 'final_three'
+PROFILES = ('efficient', 'balanced', 'quality')
+
+POLICIES = {
+    'efficient': {
+        'fiqa': {'kind': 'fixed', 'mode': 'direct', 'name': 'hybrid'},
+        'scifact': {'kind': 'gain', 'mode': 'bm25_probe', 'name': 'ridge',
+                    'price': .008, 'margin': -.015, 'retain': True}
+    },
+    'balanced': {
+        'fiqa': {'kind': 'gain', 'mode': 'hybrid_probe', 'name': 'nn_wide_gain',
+                 'price': .00035, 'margin': .05, 'retain': False},
+        'scifact': {'kind': 'gain', 'mode': 'hybrid_probe', 'name': 'nn_ensemble',
+                    'price': .00045, 'margin': .0075, 'retain': False}
+    },
+    'quality': {
+        'fiqa': {'kind': 'gain', 'mode': 'hybrid_probe', 'name': 'nn_pairwise',
+                 'price': 0., 'margin': .05, 'ce_bias': 0., 'allowed': 'all'},
+        'scifact': {'kind': 'gain', 'mode': 'hybrid_probe', 'name': 'blend',
+                    'price': 0., 'margin': 0., 'ce_bias': 0., 'allowed': 'all'}
+    }
+}
+MODES = ('bm25_probe', 'hybrid_probe')
+
 
 @dataclass
 class Prepared:
-    data: object
-    rows: dict
-    x1: np.ndarray
-    x2: dict
-    t1: np.ndarray
-    t2: dict
-    @property
-    def domains(self):
-        return np.asarray(self.data.datasets)
+    data: RouterData
+    domains: np.ndarray
+    features: dict
+    elapsed: dict
 
 
-def rank(row):
-    return row['doc_ids'],row['scores']
+def indexes():
+    return {ds: CorpusTerms(dict(zip(*load_corpus(ds)))) for ds in DATASETS}
 
 
 def prepare(split, corpus):
-    """Join cached rankings and labels; extract and time the shared gate features."""
+    print(f'Preparing {split}: original retrieval outcomes only', flush=True)
     data = load_router_data(split)
-    rows = {m: {} for m in METHODS}
-    for ds, m in itertools.product(DATASETS, METHODS):
-        path = DATA_DIRECTORY / 'retrieval_results' / ds / split / f'{m}.jsonl'
-        for row in read_jsonl(path):
-            key = ds, str(row['query_id'])
-            rows[m][key] = row
-    x1, t1 = [], []
-    x2 = {mode: [] for mode in ('scores', 'text')}
-    t2 = {mode: [] for mode in x2}
-    for i, key in enumerate(data.keys):
-        ds, _ = key
-        text = data.texts[i]
-        sparse, dense, hybrid = [rank(rows[m][key]) for m in ('bm25', 'dense_finetuned', 'hybrid')]
+    records = {}
+    for ds in DATASETS:
+        for method in ('bm25', 'dense_finetuned', 'hybrid'):
+            path = DATA_DIRECTORY / 'retrieval_results' / ds / split / f'{method}.jsonl'
+            records[ds, method] = {str(r['query_id']): (r['doc_ids'], r['scores'])
+                                    for r in read_jsonl(path)}
+    values = {m: [] for m in MODES}
+    timing = {m: [] for m in MODES}
+    for i, (ds, qid) in enumerate(data.keys):
+        text, terms = data.texts[i], corpus[ds]
+        sparse, dense, hybrid = [records[ds, method][qid]
+                                  for method in ('bm25', 'dense_finetuned', 'hybrid')]
         start = time.perf_counter()
-        first = first_features(text, ds, sparse)
-        t1.append((time.perf_counter()-start)*1000)
-        x1.append(first)
-        for mode in x2:
-            start = time.perf_counter()
-            x2[mode].append(second_features(text, ds, sparse, dense, hybrid, mode, corpus[ds], first=first))
-            t2[mode].append((time.perf_counter()-start)*1000)
-    return Prepared(data, rows, np.array(x1), {k:np.array(v) for k,v in x2.items()},
-                    np.array(t1), {k:np.array(v) for k,v in t2.items()})
+        query = terms.query(text)
+        direct = direct_features(text, ds, terms, query)
+        cheap = bm25_features(text, ds, terms, query, sparse, direct)
+        values['bm25_probe'].append(cheap)
+        timing['bm25_probe'].append((time.perf_counter()-start)*1000)
+        rich = hybrid_features(text, ds, terms, query, sparse, dense, hybrid, cheap)
+        values['hybrid_probe'].append(rich)
+        timing['hybrid_probe'].append((time.perf_counter()-start)*1000)
+        if (i+1) % 500 == 0 or i+1 == len(data.keys):
+            print(f'  {i+1}/{len(data.keys)}', flush=True)
+    return Prepared(data, np.asarray(data.datasets),
+                    {m: np.asarray(v) for m, v in values.items()},
+                    {m: np.asarray(v) for m, v in timing.items()})
 
 
-def classifier(kind, y):
-    if len(np.unique(y))<2: return DummyClassifier(strategy='constant',constant=int(y[0]))
-    if kind=='mlp':
-        return make_pipeline(StandardScaler(),MLPClassifier(hidden_layer_sizes=(32,16),activation='relu',alpha=.1,learning_rate_init=.001,max_iter=400,early_stopping=True,validation_fraction=.15,n_iter_no_change=20,random_state=SEED))
-    return make_pipeline(StandardScaler(),LogisticRegression(C=.2,max_iter=1000,random_state=SEED))
+def combine(train, validation):
+    keys = train.data.keys + validation.data.keys
+    if len(set(keys)) != len(keys):
+        raise ValueError('Router train and validation overlap.')
+    order = sorted(range(len(keys)), key=keys.__getitem__)
+    texts = train.data.texts + validation.data.texts
+    data = RouterData('router_train+validation', [keys[i] for i in order],
+                      [texts[i] for i in order],
+                      np.vstack([train.data.quality, validation.data.quality])[order],
+                      np.vstack([train.data.latency, validation.data.latency])[order])
+    return Prepared(data, np.asarray(data.datasets),
+                    {m: np.vstack([train.features[m], validation.features[m]])[order] for m in MODES},
+                    {m: np.r_[train.elapsed[m], validation.elapsed[m]][order] for m in MODES})
 
 
-def probability(model,x):
-    pos=np.flatnonzero(model.classes_==1)
-    return float(model.predict_proba(x.reshape(1,-1))[0,pos[0]]) if len(pos) else 0.
+def execution_cost(latency, mode):
+    t = latency.copy()
+    if mode == 'bm25_probe':
+        t[:, [P, D]] += t[:, B, None]
+    elif mode == 'hybrid_probe':
+        t[:, P] += t[:, H]
+        t[:, [B, D]] = t[:, H, None]
+    return t
 
 
-def early_exit_target(quality, target):
-    """Train-only labels; best_later protects gains from the expensive stage."""
-    ref=quality[:,H] if target=='hybrid' else np.maximum(quality[:,H],quality[:,R])
-    return (quality[:,B]>=ref-.02-1e-12).astype(int)
+def decide(scores, costs, policy):
+    if policy['kind'] == 'fixed':
+        return np.full(len(scores), METHODS.index(policy['name']), dtype=int)
+    u = scores.copy()
+    u -= policy['price'] * costs
+    u[:, [B, P, D]] -= policy['margin']
+    u[:, H] += 1e-10
+    u[:, R] += policy.get('ce_bias', 0.)
+    if policy.get('retain', False):
+        u[:, [P, D, R]] = -np.inf
+    return np.argmax(u, axis=1)
 
 
-def fit_models(train):
-    """Fit only the three exit models and two gain models used in the paper.
-
-    Keep hyperparameters, feature dimensions and seed from the tested version.
-    These small scikit-learn models intentionally train on CPU.
-    """
-    q=train.data.quality
-    models1={}; models2={}
-    for name in STAGE1_NAMES:
-        target,kind=name.rsplit('_',1)
-        y=early_exit_target(q,target)
-        model=classifier(kind,y); model.fit(train.x1,y)
-        models1[name]=model
-    delta=q[:,R]-q[:,H]
-    for name,mode in [('gbdt_scores','scores'),('gbdt_text','text')]:
-        model=HistGradientBoostingRegressor(max_iter=100,max_leaf_nodes=7,min_samples_leaf=40,
-                    l2_regularization=10.,random_state=SEED)
-        model.fit(train.x2[mode],delta)
-        models2[name]={'mode':mode,'kind':'gain','model':model}
-    costs={ds:max(1.,float(np.median((train.data.latency[:,R]-train.data.latency[:,H])[train.domains==ds]))) for ds in DATASETS}
-    gains={ds:float(np.mean(delta[train.domains==ds])) for ds in DATASETS}
-    return {'stage1':models1,'stage2':models2,'cost_ms':costs,'domain_mean_gain':gains,
-            'domain_quality':{ds:train.data.quality[train.domains==ds].mean(axis=0) for ds in DATASETS},
-            'domain_latency':{ds:train.data.latency[train.domains==ds].mean(axis=0) for ds in DATASETS}}
+def counts(prep):
+    return {ds: int((prep.domains == ds).sum()) for ds in DATASETS}
 
 
-def raw_score(spec,x):
-    return float(np.clip(spec['model'].predict(x.reshape(1,-1))[0],-1,1))
+def fit_bundle(prep, retrieval_config, threads=4):
+    required = {m: set() for m in MODES}
+    for policies in POLICIES.values():
+        for p in policies.values():
+            if p['kind'] == 'gain':
+                required[p['mode']].add(p['name'])
+    print(f'Fitting {len(prep.domains)} queries: {counts(prep)}', flush=True)
+    with threadpool_limits(threads):
+        projection = QueryProjection(SEED).fit(prep.data.texts)
+        text = projection.transform(prep.data.texts)
+        specs, costs = {}, {}
+        for mode, names in required.items():
+            print(f'  {mode}: {sorted(names)}', flush=True)
+            x = np.column_stack([prep.features[mode], text])
+            specs[mode] = fit_models(x, prep.data.quality, names,
+                                    seed=SEED, share=FIQA_SHARE,
+                                    max_iter=MAX_EPOCHS, members=MEMBERS)
+            t = execution_cost(prep.data.latency, mode)
+            costs[mode] = {ds: t[prep.domains == ds].mean(axis=0) for ds in DATASETS}
+    profiles = {}
+    for name, policies in POLICIES.items():
+        profiles[name] = {}
+        for ds, p in policies.items():
+            entry = {'policy': dict(p)}
+            if p['kind'] == 'gain':
+                entry.update(spec=specs[p['mode']][p['name']],
+                             cost=costs[p['mode']][ds])
+            profiles[name][ds] = entry
+    return {'methods': METHODS, 'profiles': profiles, 'projection': projection, 'retrieval_config': retrieval_config}
 
 
-def priority(bundle,name,x,ds):
-    return raw_score(bundle['stage2'][name],x)/bundle['cost_ms'][ds]
-
-
-def time_predictions(prep,bundle):
-    # Per-query inference, with warmup. Feature computation has been measured
-    # separately using the identical code. No batch prediction in timing.
-    p1={}; h1={}; p2={}; h2={}; raw={}
-    for name,model in bundle['stage1'].items():
-        for x in prep.x1[:5]: probability(model,x)
-        p=[]; t=[]
-        for x in prep.x1:
-            s=time.perf_counter(); p.append(probability(model,x)); t.append((time.perf_counter()-s)*1000)
-        p1[name]=np.array(p); h1[name]=prep.t1+np.array(t)
-    for name,spec in bundle['stage2'].items():
-        mode=spec['mode']; xx=prep.x2[mode]
-        for x in xx[:5]: raw_score(spec,x)
-        p=[]; t=[]
-        for x in xx:
-            s=time.perf_counter(); p.append(raw_score(spec,x)); t.append((time.perf_counter()-s)*1000)
-        raw[name]=np.array(p); p2[name]=raw[name]/np.array([bundle['cost_ms'][d] for d in prep.domains]); h2[name]=prep.t2[mode]+np.array(t)
-    return p1,h1,p2,h2,raw
-
-
-def policy_grid(train,bundle):
-    # Thresholds are computed from TRAIN predictions, not validation ranks.
-    first=[{'name':'off','threshold':None,'domains':[]}]
-    for name in bundle['stage1']:
-        for t,domains in itertools.product((.70,.85), (list(DATASETS),['scifact'])):
-            first.append({'name':name,'threshold':t,'domains':domains})
-    second=[{'name':'never','threshold':None},{'name':'always','threshold':None}]
-    for name,spec in bundle['stage2'].items():
-        p=np.array([priority(bundle,name,x,d) for x,d in zip(train.x2[spec['mode']],train.domains)])
-        thresholds=np.unique(np.quantile(p,[0,.1,.25,.5,.75,.9,.95]))
-        if spec['kind']=='gain': thresholds=np.unique(np.r_[thresholds,0.])
-        second.extend({'name':name,'threshold':float(t)} for t in thresholds)
-    # Finite, deterministic grid. No searching over test data.
-    return [{'id':f'candidate_{i:04d}','stage1':a,'stage2':b} for i,(a,b) in enumerate(itertools.product(first,second))]
-
-
-def decisions(prep,predictions,policy,bundle):
-    p1,h1,p2,h2,_=predictions; n=len(prep.data.keys)
-    a,b=policy['stage1'],policy['stage2']; active=np.isin(prep.domains,a['domains'])
-    stop=np.zeros(n,dtype=bool); overhead=np.zeros(n)
-    if a['name']!='off':
-        stop=active & (p1[a['name']]>=a['threshold']); overhead+=np.where(active,h1[a['name']],0)
-    reached=~stop
-    if b['name']=='never': rerank=np.zeros(n,dtype=bool)
-    elif b['name']=='always': rerank=reached.copy()
-    else:
-        rerank=reached & (p2[b['name']]>=b['threshold'])
-        # Stage 1 feature construction was timed separately; do not compute it again.
-        mode=bundle['stage2'][b['name']]['mode']
-        first_needed=np.where(active,0,prep.t1)
-        overhead+=np.where(reached,h2[b['name']]+first_needed,0)
-    chosen=np.where(stop,B,np.where(rerank,R,H))
-    idx=np.arange(n)
-    quality=prep.data.quality[idx,chosen]
-    latency=prep.data.latency[idx,chosen]+overhead
-    return chosen,quality,latency,overhead
-
-
-def budget_name(budget):
-    return f'budget_{int(budget)}ms'
-
-
-def normalize_budgets(budgets):
-    """Always retain the reference 40 ms point; other budgets are optional."""
-    return tuple(sorted({40.,*(float(b) for b in budgets)}))
-
-
-def select_policies(results,prep,budgets=BUDGETS):
-    learned=[r for r in results if r['policy']['stage1']['name']!='off' or r['policy']['stage2']['name'] not in ('always','never')]
-    def m(r,k): return r['metrics']['all'][k]
-    def best_quality(rows): return max(rows,key=lambda r:(m(r,'ndcg@10'),-m(r,'mean_latency_ms'))) if rows else None
-    fallback={'id':'fixed_hybrid_fallback','stage1':{'name':'off','threshold':None,'domains':[]},'stage2':{'name':'never','threshold':None}}
-    hybrid=float(prep.data.quality[:,H].mean()); ref=float(prep.data.quality[:,R].mean())
-    ht=float(prep.data.latency[:,H].mean())
-    keep=[r for r in learned if m(r,'ndcg@10')>=hybrid-RETENTION_TOLERANCE]
-    # The retain-hybrid mode is a cheap early-exit policy; never run CE here.
-    cheap=[r for r in keep if r['policy']['stage2']['name']=='never' and m(r,'mean_latency_ms')<ht]
-    retain=min(cheap,key=lambda r:(m(r,'mean_latency_ms'),-m(r,'ndcg@10')))['policy'] if cheap else fallback
-    good=[r for r in learned if m(r,'ndcg@10')>=max(hybrid,ref-RETENTION_TOLERANCE) and m(r,'mean_latency_ms')<=PRIMARY_BUDGET]
-    gains=[r for r in learned if m(r,'ndcg@10')>hybrid and m(r,'mean_latency_ms')<=PRIMARY_BUDGET]
-    efficient=[r for r in keep if m(r,'mean_latency_ms')<ht]
-    if good:
-        primary=min(good,key=lambda r:(m(r,'mean_latency_ms'),-m(r,'ndcg@10')))['policy']
-    elif gains:
-        primary=best_quality(gains)['policy']
-    elif efficient:
-        primary=min(efficient,key=lambda r:(m(r,'mean_latency_ms'),-m(r,'ndcg@10')))['policy']
-    else:
-        primary=fallback
-    selected={'retain_hybrid':retain,'primary':primary}
-    # Include fixed hybrid as a meaningful fallback under a feasible budget.
-    # A missing operating point means no candidate met that validation budget.
-    for budget in normalize_budgets(budgets):
-        chosen=best_quality([r for r in learned if m(r,'mean_latency_ms')<=budget])
-        if ht<=budget and (chosen is None or m(chosen,'ndcg@10')<hybrid):
-            selected[budget_name(budget)]=fallback
-        elif chosen:
-            selected[budget_name(budget)]=chosen['policy']
-        else:
-            print(f'No policy satisfies the {budget:g} ms validation budget.')
-    return selected
-
-
-def corpus_lookup():
-    return {ds:dict(zip(*load_corpus(ds))) for ds in DATASETS}
-
-
-def validation_metrics(prep, chosen, quality, latency):
-    """Small validation summary. Latencies are replay estimates, not live timings."""
-    out = {}
+def metrics(prep, actions, latency):
+    q = prep.data.quality[np.arange(len(actions)), actions]
+    output = {}
     for ds in ('all', *DATASETS):
-        mask = np.ones(len(quality), dtype=bool) if ds == 'all' else prep.domains == ds
-        out[ds] = {
-            'n': int(mask.sum()),
-            'ndcg@10': float(quality[mask].mean()),
-            'mean_latency_ms': float(latency[mask].mean()),
-            'selection_counts': {m: int((chosen[mask] == j).sum()) for j, m in enumerate(METHODS)},
+        mask = np.ones(len(actions), bool) if ds == 'all' else prep.domains == ds
+        output[ds] = {
+            'queries': int(mask.sum()),
+            'ndcg@10': float(q[mask].mean()),
+            'mean_ms': float(latency[mask].mean()),
+            'p95_ms': float(np.percentile(latency[mask], 95)),
+            'action_counts': {method: int((actions[mask] == i).sum()) for i, method in enumerate(METHODS)}
         }
-    return out
+    return output
 
 
-def write_validation(prep, bundle, predictions, selected):
-    baselines = {}
-    for j, name in enumerate(METHODS):
-        baselines[name] = validation_metrics(prep, np.full(len(prep.data.keys), j),
-                            prep.data.quality[:,j], prep.data.latency[:,j])
-    policies = {}
-    for name, policy in selected.items():
-        chosen, q, t, _ = decisions(prep, predictions, policy, bundle)
-        policies[name] = {'policy':policy, 'metrics':validation_metrics(prep, chosen, q, t)}
-    directory = OUT / 'validation'
-    save_json(directory / 'report.json', {'split':'validation', 'timing':'Replay estimate: cached retrieval latency + reached router overhead',
-              'baselines':baselines, 'selected':policies}, indent=2)
-    rows = []
-    for name, metrics in {**baselines, **{k:v['metrics'] for k,v in policies.items()}}.items():
-        for ds, m in metrics.items():
-            rows.append({'policy':name, 'dataset':ds, **{k:v for k,v in m.items() if k != 'selection_counts'},
-                         **{f'count_{method}':n for method,n in m['selection_counts'].items()}})
-    with (directory/'comparison.csv').open('w', newline='', encoding='utf-8') as f:
-        writer = csv.DictWriter(f, fieldnames=list(rows[0])); writer.writeheader(); writer.writerows(rows)
-    for dataset in ('all', *DATASETS):
-        title = 'Overall' if dataset == 'all' else dataset.upper()
+def validation_report(prep, bundle):
+    prediction = {}
+    with threadpool_limits(1):
+        text, text_ms = [], []
+        for query in prep.data.texts:
+            start = time.perf_counter()
+            text.append(bundle['projection'].transform([query])[0])
+            text_ms.append((time.perf_counter()-start)*1000)
+        text, text_ms = np.asarray(text), np.asarray(text_ms)
+        for name, entries in bundle['profiles'].items():
+            actions = np.empty(len(prep.domains), dtype=int)
+            latency = np.empty(len(prep.domains))
+            for ds, entry in entries.items():
+                mask = prep.domains == ds
+                p = entry['policy']
+                if p['kind'] == 'fixed':
+                    actions[mask] = H
+                    latency[mask] = prep.data.latency[mask, H]
+                    continue
+                mode = p['mode']
+                x = np.column_stack([prep.features[mode][mask], text[mask]])
 
-        print(f'\n=== Validation - {title} ===')
-
-        for row in rows:
-            if row['dataset'] == dataset:
-                print(
-                    f"{row['policy']:25} "
-                    f"nDCG@10={row['ndcg@10']:.4f}  "
-                    f"mean={row['mean_latency_ms']:.3f} ms"
-                )
-
-    print(f'\nValidation results: {directory}')
-
-
-def save_frozen(bundle, selected, budgets):
-    MODEL.mkdir(parents=True, exist_ok=True)
-    joblib.dump(bundle, MODEL / 'bundle.joblib')
-    manifest = {'selected_policies': selected, 'budgets_ms': list(budgets)}
-    save_json(MODEL / 'manifest.json', manifest, indent=2)
-    return manifest
-
-
-def load_frozen():
-    """Load fitted models and selected policies for inference."""
-    return joblib.load(MODEL/'bundle.joblib'), load_json(MODEL/'manifest.json')
-
-
-def train(budgets=BUDGETS):
-    budgets = normalize_budgets(budgets)
-    corpus = corpus_lookup()
-    tr = prepare('router_train', corpus)
-    va = prepare('validation', corpus)
-    print('Fitting three early-exit classifiers and two reranking-gain models (CPU)')
-    bundle = fit_models(tr)
-    grid = policy_grid(tr, bundle)
-    predictions = time_predictions(va, bundle)
-    candidates = []
-    for policy in grid:
-        _, q, t, _ = decisions(va, predictions, policy, bundle)
-        candidates.append({'policy':policy, 'metrics':{'all':{'ndcg@10':float(q.mean()), 'mean_latency_ms':float(t.mean())}}})
-    selected = select_policies(candidates, va, budgets)
-    save_frozen(bundle, selected, budgets)
-    write_validation(va, bundle, predictions, selected)
-    print(f'Trained router and selected policies saved to {MODEL}')
+                for row in x[:3]:
+                    predict(entry['spec'], row[None, :])
+                elapsed, selected = [], []
+                for row in x:
+                    start = time.perf_counter()
+                    scores = predict(entry['spec'], row[None, :])
+                    selected.append(int(decide(scores, entry['cost'], p)[0]))
+                    elapsed.append((time.perf_counter()-start)*1000)
+                actions[mask] = selected
+                latency[mask] = (execution_cost(prep.data.latency[mask], mode)
+                                 [np.arange(len(selected)), selected]
+                                 + prep.elapsed[mode][mask] + text_ms[mask] + np.asarray(elapsed))
+            prediction[name] = metrics(prep, actions, latency)
+    baselines = {method: metrics(prep, np.full(len(prep.domains), i), prep.data.latency[:, i])
+                 for i, method in enumerate(METHODS)}
+    results = {**baselines, **prediction}
+    destination = OUT / 'validation'
+    destination.mkdir(parents=True, exist_ok=True)
+    save_json(destination / 'report.json',
+              {'split': 'validation', 'stage': 'before_refit', 'timing': 'retrieval replay + router overhead', 
+               'policies': POLICIES, 'results': results}, indent=2)
+    with (destination / 'comparison.csv').open('w', newline='', encoding='utf-8') as file:
+        writer = csv.DictWriter(file, fieldnames=['dataset', 'method', 'queries', 'ndcg@10', 'mean_ms', 'p95_ms'])
+        writer.writeheader()
+        for ds in ('all', *DATASETS):
+            print(f'\n=== Validation - {ds.upper()} (before refit) ===')
+            for name, groups in results.items():
+                r = groups[ds]
+                writer.writerow({'dataset': ds, 'method': name, **{k: r[k] for k in ('queries', 'ndcg@10', 'mean_ms', 'p95_ms')}})
+                print(f'{name:24s} nDCG@10={r["ndcg@10"]:.4f} mean={r["mean_ms"]:8.3f} ms')
+                if name in PROFILES:
+                    print(f'  Actions: {r["action_counts"]}')
+    print(f'Validation results: {destination}', flush=True)
+    return results
 
 
-class FinalCascade:
-    """Live policy. Reuses all completed work and never reads qrels."""
-    def __init__(self,retrievers,bundle,policy,dataset):
-        self.retrievers=retrievers; self.bundle=bundle; self.policy=policy; self.dataset=dataset
-        self.doc_texts=retrievers['hybrid_rerank'].doc_texts
+class QueryRouter:
+    def __init__(self, retrievers, bundle, profile, dataset, terms):
+        self.r = retrievers
+        self.entry = bundle['profiles'][profile][dataset]
+        self.projection = bundle['projection']
+        self.dataset = dataset
+        self.terms = terms
 
-    def search(self,query,k=TOP_K):
-        r=self.retrievers; a,b=self.policy['stage1'],self.policy['stage2']
-        sparse=r['bm25'].search(query,TOP_K); first=None; prob=None; score=None
-        if a['name']!='off' and self.dataset in a['domains']:
-            first=first_features(query,self.dataset,sparse)
-            prob=probability(self.bundle['stage1'][a['name']],first)
-            if prob>=a['threshold']:
-                return sparse[0][:k],sparse[1][:k],{'method':'bm25','stage1_probability':prob,'stage2_priority':None}
-        dense=r['dense_finetuned'].search(query,TOP_K)
-        hybrid=r['hybrid'].fuse_rankings(sparse[0],dense[0],TOP_K)
-        if b['name']=='always': use_ce=True
-        elif b['name']=='never': use_ce=False
+    def search(self, query, k=TOP_K):
+        r, entry = self.r, self.entry
+        p = entry['policy']
+        if p['kind'] == 'fixed':
+            ids, scores = r[p['name']].search(query, k)
+            return ids, scores, {'method': p['name'], 'mode': 'fixed'}
+        mode = p['mode']
+        sparse = r['bm25'].search(query, TOP_K)
+        dense = hybrid = None
+        if mode == 'hybrid_probe':
+            dense = r['dense_finetuned'].search(query, TOP_K)
+            hybrid = r['hybrid'].fuse_rankings(sparse[0], dense[0], TOP_K)
+        x = features(mode, query, self.dataset, self.terms, sparse, dense, hybrid)
+        x = np.r_[x, self.projection.transform([query])[0]][None, :]
+        action = int(decide(predict(entry['spec'], x), entry['cost'], p)[0])
+        method = METHODS[action]
+        if action == P:
+            ids, scores = r[method].search(query, k)
+        elif action == B:
+            ids, scores = sparse
+        elif action == D:
+            ids, scores = dense if dense is not None else r[method].search(query, TOP_K)
         else:
-            spec=self.bundle['stage2'][b['name']]
-            x=second_features(query,self.dataset,sparse,dense,hybrid,spec['mode'],self.doc_texts,first=first)
-            score=priority(self.bundle,b['name'],x,self.dataset); use_ce=score>=b['threshold']
-        if use_ce:
-            ids,scores=r['hybrid_rerank'].rerank_candidates(query,hybrid[0],k)
-            method='hybrid_rerank'
-        else:
-            ids,scores=hybrid[0][:k],hybrid[1][:k]; method='hybrid'
-        return ids,scores,{'method':method,'stage1_probability':prob,'stage2_priority':score}
+            if dense is None:
+                dense = r['dense_finetuned'].search(query, TOP_K)
+            if hybrid is None:
+                hybrid = r['hybrid'].fuse_rankings(sparse[0], dense[0], TOP_K)
+            ids, scores = hybrid if action == H else r['hybrid_rerank'].rerank_candidates(query, hybrid[0], k)
+        return ids[:k], scores[:k], {'method': method, 'mode': mode}
 
 
-def live_retrievers(dataset):
-    from retrieval.run_retrieval_methods import build_retrievers
-    return build_retrievers(dataset)
+def save_bundle(bundle, prep, path, stage, train_counts, validation_counts):
+    path.mkdir(parents=True, exist_ok=True)
+    joblib.dump(bundle, path / 'bundle.joblib')
+    save_json(path / 'manifest.json', {
+        'stage': stage, 'methods': list(METHODS), 'policies': POLICIES,
+        'selection': 'previous validation experiments; fixed before this run',
+        'training_splits': ['router_train'] if stage == 'train_only' else ['router_train', 'validation'],
+        'training_counts': counts(prep), 'router_train_counts': train_counts,
+        'validation_counts': validation_counts,
+        'training_queries': len(prep.domains), 'seed': SEED, 'neural_members': MEMBERS,
+        'neural_max_epochs': MAX_EPOCHS, 'neural_target_fiqa_share': FIQA_SHARE,
+        'neural_configs': CONFIGS,
+        'internal_mlp_early_stopping_fraction': .15,
+        'retrieval_config': bundle['retrieval_config']
+    }, indent=2)
+
+
+def train(threads=4, skip_refit=False):
+    retrieval_config = load_json(PROJECT_ROOT / 'retrieval_config.json')
+    print('Fixed final policies:')
+    for name, policy in POLICIES.items():
+        print(f'  {name}: {policy}')
+    with threadpool_limits(1):
+        corpus = indexes()
+        tr = prepare('router_train', corpus)
+    print('\n=== Stage 1: fit router_train ===')
+    initial = fit_bundle(tr, retrieval_config, threads)
+    with threadpool_limits(1):
+        va = prepare('validation', corpus)
+    validation_report(va, initial)
+    save_bundle(initial, tr, MODEL / 'train_only', 'train_only', counts(tr), counts(va))
+    if skip_refit:
+        save_bundle(initial, tr, MODEL, 'train_only', counts(tr), counts(va))
+        return
+    del initial
+    print('\n=== Stage 2: final refit on router_train + validation ===')
+    combined = combine(tr, va)
+    final = fit_bundle(combined, retrieval_config, threads)
+    save_bundle(final, combined, MODEL, 'final_refit', counts(tr), counts(va))
+    print(f'\n=== Final refitted routers: {MODEL} ===', flush=True)
 
 
 def main():
     parser = argparse.ArgumentParser(description=__doc__)
-    parser.add_argument('--budgets', type=int, nargs='+', default=[40])
+    parser.add_argument('--train-threads', type=int, default=4)
+    parser.add_argument('--skip-refit', action='store_true')
     args = parser.parse_args()
-    with threadpool_limits(limits=1):
-        train(args.budgets)
+    train(args.train_threads, args.skip_refit)
 
 
 if __name__ == '__main__':

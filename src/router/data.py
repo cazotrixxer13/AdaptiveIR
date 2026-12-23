@@ -1,11 +1,5 @@
-"""Join frozen retrieval outcomes with split queries by (dataset, query_id).
-
-The final gates use retrieval-aware features, not cached TF-IDF/SVD vectors.
-"""
 from dataclasses import dataclass
-
 import numpy as np
-
 from utils import DATASETS, DATA_DIRECTORY, load_json, read_jsonl
 
 METHODS = ("bm25", "dense_pretrained", "dense_finetuned", "hybrid", "hybrid_rerank")
@@ -26,9 +20,7 @@ class RouterData:
 
 
 def load_router_data(split):
-    """Join retrieval labels and query text by dataset and query ID."""
-    expected_text = {
-        (ds, str(qid)): text
+    expected_text = {(ds, str(qid)): text
         for ds in DATASETS
         for qid, text in load_json(DATA_DIRECTORY / "splits" / ds / f"queries_{split}.json").items()
     }
